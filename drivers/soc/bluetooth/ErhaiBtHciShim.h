@@ -30,6 +30,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ErhaiCoverMtu.h"
+
 namespace sm8750bt {
 
 struct ErhaiBtHciShim {
@@ -51,8 +53,10 @@ struct ErhaiBtHciShim {
   size_t rxHead = 0;
   size_t rxLen = 0;
 
+  ErhaiCoverMtu cover{};
   struct RxFramer {
-    uint8_t hdr[7] = {};
+    uint8_t hdr[15] = {};
+    bool kaStart = false;
     uint8_t leMeta[16] = {};
     size_t pos = 0;
     size_t total = 0;
@@ -139,6 +143,8 @@ struct ErhaiBtHciShim {
     for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
     for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i]);
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
+    cover.reset();
+    rxFramer.kaStart = false;
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -163,6 +169,8 @@ struct ErhaiBtHciShim {
 
   void resetControllerState()
   {
+    cover.reset();
+    rxFramer.kaStart = false;
     hasRandomAddress = false;
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
@@ -431,6 +439,7 @@ struct ErhaiBtHciShim {
   {
     if (f.pos == 0) {
       f.hdr[0] = b;
+      f.kaStart = true;
       f.patchCmdMask = false;
       f.watchBufSize = false;
       f.watchLeFeat = false;
@@ -445,7 +454,11 @@ struct ErhaiBtHciShim {
       }
       return b;
     }
-    if (f.pos < sizeof(f.hdr)) f.hdr[f.pos] = b;
+    // Extend the existing prefix only for connection events and candidate ATT frames.
+    if (f.pos < 7u || (f.pos < sizeof(f.hdr) && f.kaStart &&
+        ((f.hdr[0] == 4 && f.hdr[1] == 0x3e && ErhaiCoverMtu::linkSize(f.hdr[3]) == f.total) ||
+         (f.hdr[0] == 2 && f.total == 12 && ErhaiCoverMtu::word(f.hdr + 5) == 3))))
+      f.hdr[f.pos] = b;
     if (f.hdr[0] == 0x04u && f.pos == 2) {
       f.total = 3u + size_t(b);
     } else if (f.hdr[0] == 0x03u && f.pos == 3) {
@@ -453,6 +466,8 @@ struct ErhaiBtHciShim {
     } else if (f.hdr[0] == 0x02u && f.pos == 4) {
       f.total = 5u + (size_t(f.hdr[3]) | (size_t(b) << 8));
       if (f.total > kMaxRxFrameBytes) {
+        f.stopAfterFrame = true;
+        if (self) self->cover.reset();
         f.pos = 0;
         f.total = 0;
         return b;
@@ -460,6 +475,8 @@ struct ErhaiBtHciShim {
     } else if (f.hdr[0] == 0x05u && f.pos == 4) {
       f.total = 5u + ((size_t(f.hdr[3]) | (size_t(b) << 8)) & 0x3fffu);
       if (f.total > kMaxRxFrameBytes) {
+        f.stopAfterFrame = true;
+        if (self) self->cover.reset();
         f.pos = 0;
         f.total = 0;
         return b;
@@ -545,6 +562,13 @@ struct ErhaiBtHciShim {
 
     ++f.pos;
     if (f.pos >= f.total) {
+      if (f.kaStart && ErhaiCoverMtu::boundary(f.hdr, f.total)) {
+        f.stopAfterFrame = true;
+        if (self) self->cover.control(f.hdr, f.total);
+      }
+      if (self && f.kaStart && f.hdr[0] == 2 && f.total == 12) self->cover.received(f.hdr);
+      if (f.hdr[0] == 4 && f.hdr[1] == 0x3e && f.total >= 15)
+        for (size_t j = 7; j < sizeof(f.hdr); ++j) f.hdr[j] = 0;
       if (f.watchLeFeat && self && f.total == 15u) {
         for (size_t i = 0; i < 8u; ++i) self->leFeatures[i] = f.leMeta[i];
         self->hasLeFeatures = true;
@@ -906,7 +930,20 @@ struct ErhaiBtHciShim {
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
       for (size_t i = 0; i < limit; ++i) {
-        tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
+        // Commit original bytes below. Only change the trial output delivered to the
+        // host. If the high byte is missing, leave the low byte in gStream for the
+        // next UART read. A short TTY write may split these two bytes again.
+        uint8_t out = p[totalAccepted + i];
+        if (trial.kaStart && trial.total == 12 && trial.pos >= 10 && cover.targetRx(trial.hdr)) {
+          if (trial.pos == 10) {
+            if (i + 1u == rem) { chunk = i; break; }
+            const uint16_t value = ErhaiCoverMtu::word(p + totalAccepted + i);
+            if (value > ErhaiCoverMtu::kCeiling) out = uint8_t(ErhaiCoverMtu::kCeiling);
+          } else if (out > (ErhaiCoverMtu::kCeiling >> 8)) {
+            out = uint8_t(ErhaiCoverMtu::kCeiling >> 8);
+          }
+        }
+        tmp[i] = filterRxByte(trial, out);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
             (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
@@ -914,6 +951,7 @@ struct ErhaiBtHciShim {
           break;
         }
       }
+      if (!chunk) break;
       const size_t took = deliver(tmp, chunk);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, p[totalAccepted + i], this);
@@ -1085,6 +1123,7 @@ struct ErhaiBtHciShim {
         const size_t hdr = headerSize(type);
         if (!hdr) continue;  // Drop unknown H4 indicator instead of forwarding to WCN7860.
         txBuf[0] = type;
+        cover.txStart = cover.bound;
         txHave = 1;
         txNeed = hdr;
       }
@@ -1147,6 +1186,7 @@ struct ErhaiBtHciShim {
           txBuf[2] = uint8_t(txBuf[2] & ~0x30u);
           ++leAclPbFixed;
         }
+        cover.transmit(txBuf, txNeed);
       } else if (txBuf[0] == 0x03u && (txBuf[3] == 0u || (scoMtu != 0u && txBuf[3] > scoMtu))) {
         txHave = 0;
         txNeed = 0;

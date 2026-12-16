@@ -893,6 +893,22 @@ IOService *Sm8750Bluetooth::probe(IOService *provider, SInt32 *score)
   return IOService::probe(provider, score);
 }
 
+// Called on the UART worker, never from the IRQ handler. As in Sm8750Policy,
+// only query an already published service. No waiting for the cover to attach.
+static int matchErhaiCover(const uint8_t *peer)
+{
+  OSDictionary *match = IOService::serviceMatching("ErhaiKeyboard");
+  if (!match) return -3;
+  IOService *keyboard = IOService::copyMatchingService(match);
+  match->release();
+  if (!keyboard) return -3;
+  int result = -3;
+  const IOReturn rc = keyboard->callPlatformFunction("ErhaiCoverMatchPeer", false,
+      const_cast<uint8_t *>(peer), &result, nullptr, nullptr);
+  keyboard->release();
+  return rc == kIOReturnSuccess ? result : -3;
+}
+
 bool Sm8750Bluetooth::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
@@ -910,6 +926,7 @@ bool Sm8750Bluetooth::start(IOService *provider)
       return true;
     }
     fShim = ::new (shimMem) ErhaiBtHciShim();
+    fShim->cover.select = matchErhaiCover;
     fShim->resetController();
     if (!publishRadio()) {
       stage(-500, "bt-path1: no valid address or bluetooth service; the H4 endpoint stays absent");
@@ -1176,6 +1193,24 @@ void Sm8750Bluetooth::pump()
                             !(detail::seRd(p, kTxFifoStatus) & kTxWordsMask);
       if (wireIdle) (void)qbt_transport_wire_idle();
     }
+  }
+  // The UART worker may sleep for longer than the regular statistics period.
+  // Snapshot once per pump when negotiation changes, without retaining peer IDs.
+  if (fShim->cover.statsPending) {
+    fShim->cover.statsPending = false;
+    const ErhaiCoverMtu &ka = fShim->cover;
+    setProperty("ka030-mtu-no-service", ka.noService, 64);
+    setProperty("ka030-mtu-no-peer", ka.noPeer, 64);
+    setProperty("ka030-mtu-reversed", ka.reversed, 64);
+    setProperty("ka030-mtu-different", ka.different, 64);
+    setProperty("ka030-mtu-links", ka.links, 64);
+    setProperty("ka030-mtu-matches", ka.matches, 64);
+    setProperty("ka030-mtu-active", ka.bound != ErhaiCoverMtu::kNone ? 1u : 0u, 32);
+    setProperty("ka030-mtu-seen", ka.seen, 64);
+    setProperty("ka030-mtu-rx-req", ka.rxReq, 64);
+    setProperty("ka030-mtu-rx-rsp", ka.rxRsp, 64);
+    setProperty("ka030-mtu-tx-req", ka.txReq, 64);
+    setProperty("ka030-mtu-tx-rsp", ka.txRsp, 64);
   }
   if (nowUs() >= fNextStats) {
     fNextStats = nowUs() + 5000000;

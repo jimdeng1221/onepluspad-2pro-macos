@@ -22,6 +22,25 @@ paths = ["tools/build-support/collection.py", "tests/collection/"]
 run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]
+name = "keyboard-ble-cover"
+paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
+run = '''
+kb=drivers/board/erhai/keyboard
+python3 "$kb/board-header.py" boards/erhai/board.toml "$OUT/KeyboardBoard.h"
+for suite in ble-contacts ble-reports; do
+  c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$OUT" -I"$kb" "$kb/tests/$suite.cpp" -o "$OUT/$suite"
+done
+"$OUT/ble-contacts"
+# SHA-256 of the 567-byte descriptor from a KA030, version 768.
+"$OUT/ble-reports" | python3 -c '
+import hashlib, sys
+if hashlib.sha256(bytes.fromhex(sys.stdin.read())).hexdigest() != "115f8415bd91b1492381ef7add07fcee82ec77073cd6c49a29747509701fd571":
+    sys.exit("BLE report map differs from the captured descriptor")
+'
+'''
+
+[[test]]
 name = "keyboard-cover-state"
 paths = ["drivers/board/erhai/keyboard/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/keyboard/tests/cover-state.cpp -o $OUT/t && $OUT/t"
@@ -141,6 +160,15 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 name = "bluetooth-hci-shim"
 paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "bluetooth-cover-mtu"
+paths = ["drivers/soc/bluetooth/", "drivers/board/erhai/keyboard/"]
+run = '''
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Idrivers/soc/bluetooth -Idrivers/board/erhai/keyboard drivers/soc/bluetooth/tests/h4_cover_mtu.cpp -o "$OUT/t"
+"$OUT/t"
+'''
 
 [[test]]
 name = "bluetooth-h4-att-mtu-replay"
