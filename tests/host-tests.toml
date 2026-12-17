@@ -45,6 +45,18 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "keyboard-ble"
+paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
+run = '''
+kbd=drivers/board/erhai/keyboard
+python3 "$kbd/board-header.py" boards/erhai/board.toml "$OUT/KeyboardBoard.h"
+for suite in ble-contacts ble-reports; do
+    c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$kbd" "$kbd/tests/$suite.cpp" -o "$OUT/t" || exit 1
+    "$OUT/t" || exit 1
+done
+'''
+
+[[test]]
 name = "keyboard-layout"
 paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
 run = '''
